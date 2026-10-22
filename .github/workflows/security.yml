@@ -40,5 +40,5 @@ jobs:
           pip-audit --strict \
             -r app/local_extractor/requirements.txt \
             -r app/mcp_extractor/requirements.txt \
-            -r app/multi_agent_extractor/requirements.txt \
+            -r app/multi_agent_extractor/requirements.lock \
             -r evals/requirements.txt

@@ -1,20 +1,19 @@
 """
-Evaluation runner for multi_agent (A2A multi-agent system).
+Evaluation runner for the multi-agent (A2A) system in app/multi_agent_extractor.
 
-App3 is evaluated at two levels — pick with --mode:
+Requires the package: ``pip install -e app/multi_agent_extractor`` (not needed
+for --mode mock). Pick a level with --mode:
 
-  component  (default)  Evaluate each specialized agent's real work function:
-                          files_agent_server.list_invoices(folder_id)
-                          extraction_agent_server.extract_invoice(file_id, name)
-                        Requires google-adk importable + Box MCP + Gemini, but
-                        NO running servers. Scores file discovery and per-file
-                        structured-invoice accuracy.
+  component  (default)  Evaluate the agents' real work functions in-process:
+                          FilesAgent       -> BoxMCPClient.list_invoice_files
+                          ExtractionAgent  -> BoxMCPClient.extract_text + GeminiInvoiceExtractor
+                        Needs Box MCP + Gemini credentials, but no running servers.
 
-  e2e                   Drive the whole workflow through the Orchestrator over
-                        A2A (A2AClient.send_message_streaming), then score the
-                        rendered per-client report text. Requires all three
-                        servers running (ports 8001/8002/8000) + Box + Gemini.
-                        Set --folder-id to the Box folder under test.
+  e2e                   Drive the deployed system through the orchestrator over A2A
+                        (invoice_agents.client.stream_folder) and score the report.
+                        Trace steps come from the orchestrator's real progress
+                        events, so delegation order is actually checked.
+                        Needs all three servers up + Box + Gemini; set --folder-id.
 
   mock                  Offline: score each case's `mock_predicted` (extraction)
                         and synthesize a report from `expected` to exercise the
@@ -39,119 +38,145 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 
-from scorers import aggregate, score_invoice, score_report_text  # noqa: E402
-from tracing import TraceLog  # noqa: E402
+from scorers import aggregate, score_invoice, score_report_text
+from tracing import TraceLog
 
 logger = logging.getLogger("evals.multi_agent")
+
+# Orchestrator progress stage -> the agent doing the work at that stage.
+STAGE_AGENT = {
+    "listing": "FilesAgent",
+    "extracting": "ExtractionAgent",
+    "reporting": "OrchestratorAgent",
+}
 
 
 def _load_dataset() -> list:
     return json.loads((HERE / "golden_dataset.json").read_text())
 
 
-def _import_multi_agent():
-    """Put multi_agent/ on sys.path and import the agent server modules.
-
-    Importing these constructs LlmAgent / to_a2a_app at module load, so it needs
-    google-adk installed. Raised errors are surfaced with a clear hint.
-    """
-    sys.path.insert(0, str(ROOT / "app" / "multi_agent_extractor"))
+def _require_package() -> None:
     try:
-        import extraction_agent_server  # type: ignore
-        import files_agent_server  # type: ignore
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(
-            "Could not import multi_agent agent servers (needs `google-adk`, `mcp`, and "
-            f"`google-genai` installed): {exc}"
+        import invoice_agents  # noqa: F401
+    except ImportError as exc:
+        raise SystemExit(
+            "invoice_agents is not installed: pip install -e app/multi_agent_extractor"
         ) from exc
-    return files_agent_server, extraction_agent_server
 
 
 # --- component mode -------------------------------------------------------
 async def run_component(dataset: list, traces: TraceLog) -> list:
-    files_agent_server, extraction_agent_server = _import_multi_agent()
+    _require_package()
+    from invoice_agents.box_mcp import BoxMCPClient
+    from invoice_agents.config import get_settings
+    from invoice_agents.errors import BoxMCPError, LLMExtractionError
+    from invoice_agents.llm import GeminiInvoiceExtractor
+
+    settings = get_settings()
+    extractor = GeminiInvoiceExtractor(settings)
     results = []
-    for i, case in enumerate(dataset):
-        name = case["file_name"]
-        logger.info("[%d/%d] ExtractionAgent.extract_invoice %s (box_file_id=%s)",
-                    i + 1, len(dataset), name, case["box_file_id"])
-        tr = traces.new(f"multi_agent-comp-{i:03d}", file_name=name)
-        record: dict = {"file_name": name, "expected": case["expected"]}
-
-        raw = await extraction_agent_server.extract_invoice(case["box_file_id"], name)
-        try:
-            predicted = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            logger.error("invalid JSON from ExtractionAgent for %s: %s", name, exc)
-            tr.step("ExtractionAgent", "extract_invoice", "error", error=f"json: {exc}")
-            record.update({"json_valid": False, "scores": None})
+    async with BoxMCPClient(settings) as box:
+        for i, case in enumerate(dataset):
+            name, file_id = case["file_name"], case["box_file_id"]
+            logger.info("[%d/%d] extract %s (box_file_id=%s)", i + 1, len(dataset), name, file_id)
+            tr = traces.new(f"multi_agent-comp-{i:03d}", file_name=name)
+            record: dict = {"file_name": name, "expected": case["expected"]}
+            try:
+                text = await box.extract_text(file_id)
+            except BoxMCPError as exc:
+                tr.step("ExtractionAgent", "extract_text", "error", error=str(exc))
+                record.update({"skipped": True, "reason": str(exc), "scores": None})
+                results.append(record)
+                continue
+            if not text.strip():
+                tr.step("ExtractionAgent", "extract_text", "empty")
+                record.update({"skipped": True, "reason": "no text extracted", "scores": None})
+                results.append(record)
+                continue
+            try:
+                invoice = await extractor.extract(text, source_file=name, source_file_id=file_id)
+            except LLMExtractionError as exc:
+                tr.step("ExtractionAgent", "extract_invoice", "error", error=str(exc))
+                record.update({"json_valid": False, "scores": None})
+                results.append(record)
+                continue
+            tr.step("ExtractionAgent", "extract_invoice", "success", warnings=invoice.warnings)
+            predicted = invoice.model_dump(mode="json")
+            record.update({"json_valid": True, "predicted": predicted})
+            record["scores"] = score_invoice(predicted, case["expected"], case.get("source_text"))
             results.append(record)
-            continue
-
-        if predicted.get("error"):  # extraction agent's empty-text contract
-            tr.step("ExtractionAgent", "extract_invoice", "empty", detail=predicted)
-            record.update({"skipped": True, "reason": predicted["error"], "scores": None})
-            results.append(record)
-            continue
-
-        tr.step("ExtractionAgent", "extract_invoice", "success")
-        record["json_valid"] = True
-        record["predicted"] = predicted
-        record["scores"] = score_invoice(predicted, case["expected"], case.get("source_text"))
-        results.append(record)
     return results
 
 
 async def eval_file_discovery(folder_id: str, expected_names: list, traces: TraceLog) -> dict:
-    """Files Agent: does list_invoices return exactly the expected file names?"""
-    files_agent_server, _ = _import_multi_agent()
+    """Files Agent: does discovery return exactly the expected file names?"""
+    _require_package()
+    from invoice_agents.box_mcp import BoxMCPClient
+    from invoice_agents.config import get_settings
+
     tr = traces.new("multi_agent-files", folder_id=folder_id)
-    raw = await files_agent_server.list_invoices(folder_id)
-    found = [f.get("name") for f in json.loads(raw)]
+    async with BoxMCPClient(get_settings()) as box:
+        found = [f.name for f in await box.list_invoice_files(folder_id)]
     tr.step("FilesAgent", "list_invoices", "success", output_count=len(found))
     exp, got = set(expected_names), set(found)
     return {
         "expected_files": sorted(exp),
         "found_files": sorted(got),
         "missing": sorted(exp - got),
-        "extra": sorted(got - exp),       # non-invoice files wrongly included
+        "extra": sorted(got - exp),  # non-invoice files wrongly included
         "exact_match": exp == got,
     }
 
 
 # --- e2e mode -------------------------------------------------------------
 async def run_e2e(dataset: list, folder_id: str, traces: TraceLog) -> list:
-    sys.path.insert(0, str(ROOT / "app" / "multi_agent_extractor"))
-    from a2a.client import A2AClient  # type: ignore
+    _require_package()
+    from invoice_agents.client import ProgressEvent, stream_folder
+    from invoice_agents.config import get_settings
+    from invoice_agents.models import FolderReport
+    from invoice_agents.protocol import RemoteAgent
 
+    settings = get_settings()
+    url = os.getenv("ORCHESTRATOR_URL", settings.orchestrator_url)
     tr = traces.new("multi_agent-e2e", folder_id=folder_id)
-    url = os.getenv("ORCHESTRATOR_URL", "http://localhost:8000")
-    client = A2AClient(url=url)
-    prompt = (
-        f"Process all invoices in Box folder {folder_id}. Extract client name, "
-        f"total amount, and purchased products from each, then give me a "
-        f"per-client summary report."
-    )
-    tr.step("OrchestratorAgent", "send_message", "success", url=url)
-    chunks = []
-    async for event in client.send_message_streaming(prompt):
-        text = getattr(event, "text", None)
-        if text:
-            chunks.append(text)
-    report_text = "".join(chunks)
-    tr.step("OrchestratorAgent", "build_reports", "success", chars=len(report_text))
+    orchestrator = RemoteAgent("InvoiceOrchestrator", url, settings)
+    report: FolderReport | None = None
+    last_stage = None
+    try:
+        async for item in stream_folder(orchestrator, folder_id=folder_id):
+            if isinstance(item, ProgressEvent) and item.stage != last_stage:
+                tr.step(
+                    STAGE_AGENT.get(item.stage, item.stage), item.stage, "success", total=item.total
+                )
+                last_stage = item.stage
+            elif isinstance(item, FolderReport):
+                report = item
+    finally:
+        await orchestrator.aclose()
+    assert report is not None
+    for failure in report.failures:
+        tr.step(
+            "ExtractionAgent",
+            "extract_invoice",
+            failure.status,
+            file=failure.file_name,
+            error=failure.error,
+        )
 
     expected_invoices = [c["expected"] for c in dataset]
-    report_score = score_report_text(report_text, expected_invoices)
-    # The orchestrator must consult FilesAgent before ExtractionAgent before reporting.
+    report_score = score_report_text(report.render(), expected_invoices)
     report_score["delegation_ok"] = tr.delegation_ok(
-        ["OrchestratorAgent"]  # extend if the A2A events expose sub-agent names
+        ["FilesAgent", "ExtractionAgent", "OrchestratorAgent"]
     )
-    return [{"folder_id": folder_id, "report_text": report_text,
-             "report_score": report_score}]
+    return [
+        {
+            "folder_id": folder_id,
+            "report": report.model_dump(mode="json"),
+            "report_score": report_score,
+        }
+    ]
 
 
 # --- mock mode ------------------------------------------------------------
@@ -160,13 +185,15 @@ def run_mock(dataset: list) -> list:
     for case in dataset:
         predicted = case.get("mock_predicted")
         if predicted is not None:
-            results.append({
-                "file_name": case["file_name"],
-                "predicted": predicted,
-                "expected": case["expected"],
-                "json_valid": True,
-                "scores": score_invoice(predicted, case["expected"], case.get("source_text")),
-            })
+            results.append(
+                {
+                    "file_name": case["file_name"],
+                    "predicted": predicted,
+                    "expected": case["expected"],
+                    "json_valid": True,
+                    "scores": score_invoice(predicted, case["expected"], case.get("source_text")),
+                }
+            )
     # Synthesize a perfect report from expected to exercise the report scorer.
     expected_invoices = [c["expected"] for c in dataset]
     report_text = "\n".join(
@@ -174,10 +201,12 @@ def run_mock(dataset: list) -> list:
         f"{inv['total_amount']:.2f} {inv['currency']}"
         for inv in expected_invoices
     )
-    results.append({
-        "report_text": report_text,
-        "report_score": score_report_text(report_text, expected_invoices),
-    })
+    results.append(
+        {
+            "report_text": report_text,
+            "report_score": score_report_text(report_text, expected_invoices),
+        }
+    )
     return results
 
 
@@ -185,8 +214,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Evaluate multi_agent multi-agent system.")
     ap.add_argument("--mode", choices=["component", "e2e", "mock"], default="component")
     ap.add_argument("--folder-id", default=os.getenv("EVAL_FOLDER_ID", "0"))
-    ap.add_argument("--log-level", default="INFO",
-                    help="Logging level: DEBUG, INFO, WARNING, ERROR (default INFO).")
+    ap.add_argument(
+        "--log-level",
+        default="INFO",
+        help="Logging level: DEBUG, INFO, WARNING, ERROR (default INFO).",
+    )
     args = ap.parse_args()
 
     logging.basicConfig(
@@ -214,8 +246,12 @@ def main() -> None:
     invoice_results = [r for r in results if "scores" in r]
     summary = aggregate(invoice_results) if invoice_results else {}
     report = next((r["report_score"] for r in results if "report_score" in r), None)
-    print(json.dumps({"app": "multi_agent", "mode": args.mode,
-                      "summary": summary, "report_score": report}, indent=2))
+    print(
+        json.dumps(
+            {"app": "multi_agent", "mode": args.mode, "summary": summary, "report_score": report},
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

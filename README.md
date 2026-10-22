@@ -20,10 +20,12 @@ shared evaluation pipeline lives under `evals/`.
 | --- | --- | --- |
 | [`local_extractor`](app/local_extractor/README.md) | baseline: plain function calls over a local PDF folder | `python local_invoice_app.py <folder>` |
 | [`mcp_extractor`](app/mcp_extractor/README.md) | Box file discovery + text extraction through the Model Context Protocol | `python mcp_invoice_app.py <box_folder_id>` |
-| [`multi_agent_extractor`](app/multi_agent_extractor/README.md) | splits the work across A2A agents, with Box access via MCP | see its README (3 servers + client) |
+| [`multi_agent_extractor`](app/multi_agent_extractor/README.md) | splits the work across A2A agents, with Box access via MCP; web UI + CLI | `invoice-agents demo` (no credentials) |
 
-All three share the same `Invoice` / `LineItem` / `ClientReport` data models and
-the same LLM extraction prompt, so the differences are purely architectural.
+Apps 1 and 2 share the same `Invoice` / `LineItem` / `ClientReport` data models
+and LLM extraction prompt. App 3 is the production-grade version: typed
+Pydantic models with `Decimal` money and per-currency totals, and
+structured-output extraction.
 
 ## Architecture
 
@@ -50,22 +52,23 @@ code remains — those are MCP tools.
 
 ### App 3 — `multi_agent_extractor`
 
-The workflow is split across three independent **ADK `LlmAgent`s**, each served
-over A2A. The Orchestrator delegates discovery to the Files Agent and parsing to
-the Extraction Agent; both reach Box through the shared MCP server. Numbers
-trace the orchestration sequence.
+The work is split across three agents served over **A2A**. The Orchestrator
+runs a deterministic pipeline: it asks the Files Agent for the folder's
+invoices, then fans out to the Extraction Agent (bounded concurrency, per-file
+failure reporting) and aggregates per-client reports. Both workers reach Box
+through the MCP server, and Gemini parses invoice fields. It ships as an
+installable package with a **web UI**, a CLI, Docker images, and an offline demo
+(`invoice-agents demo`). See [its README](app/multi_agent_extractor/README.md).
 
 ![App 3 — multi_agent_extractor architecture](docs/images/app3_multi_agent_extractor.png)
 
-> All three agents are LLM-driven (`google.adk` `LlmAgent`); the Gemini node is
-> shown once at the extraction step for clarity.
-
 ## Requirements
 
-Each app declares its own dependencies:
+Apps 1 and 2 declare their dependencies in `requirements.txt`; App 3 is a package:
 
 ```bash
-pip install -r app/<name>/requirements.txt
+pip install -r app/<local_extractor|mcp_extractor>/requirements.txt
+pip install -e "app/multi_agent_extractor[dev]"   # provides the `invoice-agents` command
 ```
 
 Runtime configuration (per app, as needed):

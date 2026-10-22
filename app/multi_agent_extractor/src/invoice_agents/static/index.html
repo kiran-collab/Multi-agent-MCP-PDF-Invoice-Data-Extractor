@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Invoice Reports</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>Invoice Reports</span>
+      </div>
+      <span id="status-pill" class="pill pill-unknown" role="status">Checking service…</span>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="card request" aria-labelledby="request-title">
+      <h1 id="request-title">Summarize a Box folder</h1>
+      <p class="muted">Every invoice in the folder is read and summarized per client: invoice count, total spend and products purchased.</p>
+      <form id="request-form" novalidate>
+        <label for="folder-id">Box folder ID</label>
+        <div class="input-row">
+          <input id="folder-id" name="folder_id" inputmode="numeric" autocomplete="off"
+                 placeholder="e.g. 123456789" pattern="\d{1,24}" required aria-describedby="folder-help folder-error">
+          <button id="submit-btn" type="submit" class="btn btn-primary">Generate report</button>
+          <button id="cancel-btn" type="button" class="btn" hidden>Cancel</button>
+        </div>
+        <p id="folder-help" class="hint">The number at the end of the folder's Box URL: app.box.com/folder/<strong>123456789</strong></p>
+        <p id="folder-error" class="field-error" hidden></p>
+        <div id="recent" class="recent" hidden>
+          <span class="hint">Recent:</span>
+          <div id="recent-list" class="chips"></div>
+        </div>
+      </form>
+    </section>
+
+    <section id="progress" class="card" hidden aria-live="polite">
+      <div class="progress-head">
+        <strong id="progress-label">Starting…</strong>
+        <span id="progress-elapsed" class="muted"></span>
+      </div>
+      <div class="bar" role="progressbar" aria-labelledby="progress-label" aria-valuemin="0" aria-valuemax="100">
+        <div id="progress-fill" class="bar-fill indeterminate"></div>
+      </div>
+    </section>
+
+    <section id="error" class="card alert alert-error" hidden role="alert">
+      <strong>Couldn't generate the report.</strong>
+      <p id="error-message"></p>
+    </section>
+
+    <section id="results" hidden>
+      <div class="results-head">
+        <div>
+          <h2>Folder <span id="r-folder"></span></h2>
+          <p class="muted" id="r-generated"></p>
+        </div>
+        <div class="actions">
+          <button id="dl-csv" type="button" class="btn">Download CSV</button>
+          <button id="dl-json" type="button" class="btn">Download JSON</button>
+          <button id="copy-text" type="button" class="btn">Copy text report</button>
+        </div>
+      </div>
+
+      <div id="truncated" class="alert alert-warn" hidden>
+        This folder has more files than the configured limit; only the first files were processed.
+      </div>
+
+      <div class="tiles">
+        <div class="tile"><span class="tile-label">Files found</span><span id="t-files" class="tile-value">0</span></div>
+        <div class="tile"><span class="tile-label">Invoices extracted</span><span id="t-extracted" class="tile-value">0</span></div>
+        <div class="tile"><span class="tile-label">Clients</span><span id="t-clients" class="tile-value">0</span></div>
+        <div class="tile"><span class="tile-label">Not processed</span><span id="t-failed" class="tile-value">0</span></div>
+      </div>
+
+      <section class="card" aria-labelledby="clients-title">
+        <div class="section-head">
+          <h3 id="clients-title">Clients</h3>
+          <input id="client-filter" type="search" placeholder="Filter clients" aria-label="Filter clients">
+        </div>
+        <div id="clients"></div>
+        <p id="no-clients" class="muted" hidden>No invoices were extracted from this folder.</p>
+      </section>
+
+      <section id="failures-card" class="card" hidden aria-labelledby="failures-title">
+        <h3 id="failures-title">Files not processed</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>File</th><th>Status</th><th>Reason</th></tr></thead>
+            <tbody id="failures"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <template id="client-template">
+    <details class="client">
+      <summary>
+        <span class="client-name"></span>
+        <span class="client-meta muted"></span>
+        <span class="client-total"></span>
+      </summary>
+      <div class="client-body">
+        <h4>Products purchased</h4>
+        <div class="chips products"></div>
+        <h4>Invoices</h4>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Invoice</th><th>Date</th><th class="num">Amount</th><th>File</th></tr></thead>
+            <tbody class="invoices"></tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+  </template>
+</body>
+</html>

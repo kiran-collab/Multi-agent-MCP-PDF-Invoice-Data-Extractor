@@ -15,12 +15,10 @@
 # Shared / eval core
 pydantic>=2.0
 
-# app/mcp_extractor + app/multi_agent_extractor
+# app/mcp_extractor
 mcp>=1.0.0
 google-genai>=0.3.0
 pypdf>=4.0.0
 
-# app/multi_agent_extractor
-google-adk>=0.2.0
-a2a-sdk>=0.2.0
-uvicorn>=0.30.0
+# app/multi_agent_extractor is an installable package: its dependencies live in
+# app/multi_agent_extractor/pyproject.toml and are pinned in its requirements.lock.

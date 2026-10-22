@@ -75,18 +75,16 @@ server with `BOX_DEVELOPER_TOKEN`, and **real `box_file_id` values** filled into
 python evals/run_mcp_extractor_eval.py
 ```
 
-**multi_agent_extractor** — two levels:
+**multi_agent_extractor** — needs `pip install -e app/multi_agent_extractor`:
 
 ```bash
-# component: call each agent's work function directly (needs google-adk + Box + Gemini,
-# but NO running servers)
+# component: run the agents' work functions in-process (Box MCP + Gemini, no servers)
 python evals/run_multi_agent_eval.py --mode component
 
-# e2e: drive the orchestrator over A2A (needs all three servers running:
-#   python app/multi_agent_extractor/files_agent_server.py        # 8001
-#   python app/multi_agent_extractor/extraction_agent_server.py   # 8002
-#   python app/multi_agent_extractor/orchestrator_agent_server.py # 8000
-# ), then score the rendered per-client report text
+# e2e: drive the deployed system through the orchestrator over A2A. Start the
+# agents first (`invoice-agents serve files|extraction|orchestrator`, or
+# `docker compose up`). Delegation order is checked against the orchestrator's
+# real progress events, and the per-client report is scored.
 python evals/run_multi_agent_eval.py --mode e2e --folder-id <box_folder_id>
 ```
 

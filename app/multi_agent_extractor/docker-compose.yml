@@ -1,0 +1,65 @@
+# Full stack: three agents + web UI. Only the UI is published to the host.
+#   cp .env.example .env   # fill in credentials
+#   docker compose up --build
+#   open http://localhost:8080
+x-agent: &agent
+  build: .
+  image: invoice-agents:1.0.0
+  env_file: .env
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+
+x-urls: &urls
+  FILES_AGENT_URL: http://files:8001
+  EXTRACTION_AGENT_URL: http://extraction:8002
+  ORCHESTRATOR_URL: http://orchestrator:8000
+
+x-health: &health
+  interval: 15s
+  timeout: 5s
+  retries: 5
+  start_period: 20s
+
+services:
+  files:
+    <<: *agent
+    command: ["serve", "files"]
+    environment: { <<: *urls, PUBLIC_URL: "http://files:8001" }
+    expose: ["8001"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8001/readyz', timeout=3)"]
+
+  extraction:
+    <<: *agent
+    command: ["serve", "extraction"]
+    environment: { <<: *urls, PUBLIC_URL: "http://extraction:8002" }
+    expose: ["8002"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8002/readyz', timeout=3)"]
+
+  orchestrator:
+    <<: *agent
+    command: ["serve", "orchestrator"]
+    environment: { <<: *urls, PUBLIC_URL: "http://orchestrator:8000" }
+    expose: ["8000"]
+    depends_on:
+      files: { condition: service_healthy }
+      extraction: { condition: service_healthy }
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
+
+  ui:
+    <<: *agent
+    command: ["serve", "ui"]
+    environment: { <<: *urls }
+    ports: ["8080:8080"]
+    depends_on:
+      orchestrator: { condition: service_healthy }
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
